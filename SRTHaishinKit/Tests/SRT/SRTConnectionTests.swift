@@ -47,6 +47,49 @@ import libsrt
         }
     }
 
+    @Test func closeEndsAConnectUnderWay() async throws {
+        let connection = SRTConnection()
+        let started = ContinuousClock.now
+        let connecting = Task { try await connection.connect(URL(string: "srt://127.0.0.1:10009?conntimeo=5000")) }
+        try await Task.sleep(for: .milliseconds(200))
+        await connection.close()
+        await #expect(throws: SRTConnection.Error.self) { try await connecting.value }
+        #expect(ContinuousClock.now - started < .seconds(2))
+        #expect(await connection.connected == false)
+        try await withListener("srt://:10004") { _, accepting in
+            try await connection.setSocketOption(.init(name: .streamid, value: "again"))
+            try await connection.connect(URL(string: "srt://127.0.0.1:10004?conntimeo=1000"))
+            try await accepting.value
+            #expect(await connection.connected)
+            await connection.close()
+        }
+    }
+
+    @Test func failedConnectsCloseTheirSockets() async throws {
+        let connection = SRTConnection()
+        func sockets() -> Int { (0..<Int32(1024)).filter { var value = stat(); return fstat($0, &value) == 0 && value.st_mode & S_IFMT == S_IFSOCK }.count }
+        let before = sockets()
+        for _ in 0..<8 {
+            await #expect(throws: SRTConnection.Error.self) {
+                try await connection.connect(URL(string: "srt://127.0.0.1:10009?conntimeo=100"))
+            }
+        }
+        // SRT's garbage collector frees closed sockets after a second or so.
+        try await Task.sleep(for: .seconds(4))
+        #expect(sockets() - before < 4)
+    }
+
+    @Test func triesTheNextAddress() async throws {
+        // localhost is ::1 and 127.0.0.1; only the latter listens.
+        try await withListener("srt://127.0.0.1:10005?mode=listener") { connection, accepting in
+            try await connection.setSocketOption(.init(name: .streamid, value: "kept"))
+            try await connection.connect(URL(string: "srt://localhost:10005?conntimeo=500"))
+            try await accepting.value
+            #expect(await connection.connected)
+            #expect(try await connection.getSocketOption(.streamid)?.stringValue == "kept")
+        }
+    }
+
     @Test func slowLinkReportsItsBacklogAndCloses() async throws {
         let listener = SRTConnection()
         let connection = SRTConnection()

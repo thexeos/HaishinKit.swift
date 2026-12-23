@@ -90,6 +90,9 @@ final actor SRTSocket {
     private let blockingQueue = DispatchQueue(label: "com.haishinkit.SRTHaishinKit.SRTSocket.blocking")
     // Bytes in `outputs`, on top of SRT's own send buffer.
     private var pendingBytes = 0
+    // Set again on the socket for the next address: a failed connect leaves a socket bound to that address family.
+    private var appliedOptions: [SRTSocketOption] = []
+    private var isClosed = false
     private var outputs: AsyncStream<Data>.Continuation? {
         didSet {
             oldValue?.finish()
@@ -121,6 +124,7 @@ final actor SRTSocket {
 
     func setSocketOption(_ option: SRTSocketOption) throws {
         try option.setSockflag(socket)
+        appliedOptions.append(option)
     }
 
     func open(_ url: SRTSocketURL) async throws {
@@ -130,15 +134,13 @@ final actor SRTSocket {
         guard configure(url.options, restriction: .preBind), configure(url.options, restriction: .pre) else {
             throw makeSocketError()
         }
-        let status: Int32 = try {
+        let status: Int32 = try await {
             switch url.mode {
             case .caller:
                 guard let remote = url.remote else {
                     throw Error.invalidArgument("missing remote url")
                 }
-                return try remote.resolve(AI_ADDRCONFIG) { name, length in
-                    srt_connect(socket, name, length)
-                }
+                return try await connect(try await addresses(of: remote), options: url.options)
             case .listener:
                 guard let local = url.local else {
                     throw Error.invalidArgument("missing local url")
@@ -171,6 +173,9 @@ final actor SRTSocket {
                 }
             }
         }()
+        guard !isClosed else {
+            throw Error.illegalState("closed while connecting")
+        }
         guard status != SRT_ERROR else {
             let reason = SRTRejectReason(socket: socket) ?? .unknown
             throw Error.rejected(reason)
@@ -223,6 +228,55 @@ final actor SRTSocket {
             pendingBytes += data.count
             outputs?.yield(data)
         }
+    }
+
+    private func addresses(of remote: AddrInfo) async throws -> [Data] {
+        try await withCheckedThrowingContinuation { continuation in
+            blockingQueue.async {
+                var addresses: [Data] = []
+                // Returning nil asks for the next address; it ends in failedToResolve once there is none.
+                let _: Int32? = try? remote.resolve(AI_ADDRCONFIG) { name, length in
+                    addresses.append(Data(bytes: name, count: Int(length)))
+                    return nil
+                }
+                if addresses.isEmpty {
+                    continuation.resume(throwing: Error.invalidArgument("unresolved remote url"))
+                } else {
+                    continuation.resume(returning: addresses)
+                }
+            }
+        }
+    }
+
+    /// Tries each address in turn, on a new socket after a failure.
+    private func connect(_ addresses: [Data], options: [SRTSocketOption]) async throws -> Int32 {
+        for (index, address) in addresses.enumerated() {
+            guard !isClosed else {
+                break
+            }
+            if 0 < index {
+                srt_close(socket)
+                socket = srt_create_socket()
+                for option in appliedOptions {
+                    try option.setSockflag(socket)
+                }
+                guard configure(options, restriction: .preBind), configure(options, restriction: .pre) else {
+                    throw makeSocketError()
+                }
+            }
+            let socket = socket
+            let status = await withCheckedContinuation { continuation in
+                blockingQueue.async {
+                    continuation.resume(returning: address.withUnsafeBytes {
+                        srt_connect(socket, $0.baseAddress?.assumingMemoryBound(to: sockaddr.self), Int32(address.count))
+                    })
+                }
+            }
+            if status != SRT_ERROR {
+                return status
+            }
+        }
+        return SRT_ERROR
     }
 
     private func configure(_ options: [SRTSocketOption], restriction: SRTSocketOption.Restriction) -> Bool {
@@ -308,8 +362,10 @@ extension SRTSocket: AsyncRunner {
         isRunning = true
     }
 
+    /// Also closes a socket that never got to run: one whose connect failed, or is still under way.
     func stopRunning() async {
-        guard isRunning else {
+        isClosed = true
+        guard socket != SRT_INVALID_SOCK else {
             return
         }
         srt_close(socket)

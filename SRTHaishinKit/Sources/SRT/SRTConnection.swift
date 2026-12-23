@@ -35,6 +35,7 @@ public actor SRTConnection: NetworkConnection {
     private(set) var socket: SRTSocket?
     private var streams: [SRTStream] = []
     private var listener: SRTSocket?
+    private var isConnecting = false
     private var networkMonitor: NetworkMonitor?
 
     /// Creates a connection and initializes the SRT library.
@@ -95,8 +96,14 @@ public actor SRTConnection: NetworkConnection {
         do {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Swift.Error>) in
                 Task {
+                    let opening = socket
+                    isConnecting = true
+                    defer { isConnecting = false }
                     do {
-                        try await socket?.open(url)
+                        try await opening?.open(url)
+                        guard opening === socket else {
+                            throw Error.invalidState
+                        }
                         self.uri = uri
                         switch url.mode {
                         case .caller:
@@ -112,7 +119,11 @@ public actor SRTConnection: NetworkConnection {
                         connected = await socket?.status == .connected
                         continuation.resume()
                     } catch {
-                        socket = SRTSocket()
+                        await opening?.stopRunning()
+                        // close() has put a new socket in place if it ran during the connect.
+                        if opening === socket || socket == nil {
+                            socket = SRTSocket()
+                        }
                         continuation.resume(throwing: error)
                     }
                 }
@@ -142,9 +153,9 @@ public actor SRTConnection: NetworkConnection {
         }
     }
 
-    /// Closes the connection and its streams, stops network monitoring, and resets the socket.
+    /// Closes the connection and its streams, or ends a connect under way, which then throws; stops network monitoring, and resets the socket.
     public func close() async {
-        guard uri != nil else {
+        guard uri != nil || isConnecting else {
             return
         }
         await networkMonitor?.stopRunning()
