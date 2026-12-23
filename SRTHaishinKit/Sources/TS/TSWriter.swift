@@ -26,8 +26,7 @@ final class TSWriter {
             var data = ESSpecificData()
             data.streamType = audioFormat.formatDescription.streamType
             data.elementaryPID = Self.defaultAudioPID
-            pmt.elementaryStreamSpecificData.append(data)
-            audioContinuityCounter = 0
+            setElementaryStream(data)
             writeProgramIfNeeded()
         }
     }
@@ -40,8 +39,7 @@ final class TSWriter {
             var data = ESSpecificData()
             data.streamType = videoFormat.streamType
             data.elementaryPID = Self.defaultVideoPID
-            pmt.elementaryStreamSpecificData.append(data)
-            videoContinuityCounter = 0
+            setElementaryStream(data)
             writeProgramIfNeeded()
         }
     }
@@ -75,6 +73,7 @@ final class TSWriter {
     private var rotatedTimeStamp: CMTime = .zero
     private var audioContinuityCounter: UInt8 = 0
     private var videoContinuityCounter: UInt8 = 0
+    private var programContinuityCounter: UInt8 = 0
     private var continuation: AsyncStream<Data>.Continuation? {
         didSet {
             oldValue?.finish()
@@ -143,6 +142,7 @@ final class TSWriter {
         audioContinuityCounter = 0
         videoFormat = nil
         videoContinuityCounter = 0
+        programContinuityCounter = 0
         pcrPID = Self.defaultVideoPID
         pat.programs.removeAll()
         pat.programs = [1: Self.defaultPMTPID]
@@ -198,10 +198,26 @@ final class TSWriter {
         var packets: [TSPacket] = []
         packets.append(contentsOf: pat.arrayOfPackets(Self.defaultPATPID))
         packets.append(contentsOf: pmt.arrayOfPackets(Self.defaultPMTPID))
-        for packet in packets {
+        // The PAT and the PMT are one packet each, always written together, so they share a counter.
+        for var packet in packets {
+            packet.continuityCounter = programContinuityCounter
             bytes.append(packet.data)
         }
+        programContinuityCounter = (programContinuityCounter + 1) & 0x0f
         write(bytes)
+    }
+
+    /// One entry per PID; a receiver reads a changed PMT only under a new version.
+    private func setElementaryStream(_ data: ESSpecificData) {
+        if let index = pmt.elementaryStreamSpecificData.firstIndex(where: { $0.elementaryPID == data.elementaryPID }) {
+            guard pmt.elementaryStreamSpecificData[index].data != data.data else {
+                return
+            }
+            pmt.elementaryStreamSpecificData[index] = data
+            pmt.versionNumber = (pmt.versionNumber + 1) & 0x1f
+        } else {
+            pmt.elementaryStreamSpecificData.append(data)
+        }
     }
 
     private func writeProgramIfNeeded() {
